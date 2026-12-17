@@ -20,6 +20,17 @@ follows [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 - `agent_reliability.experimental.handoff`: opt-in, bounded, failure-isolated emitter of content-free handoff events for the platform's `POST /api/v1/handoff-events` (schema_version 1). Disabled by default (nothing sent, no thread), no new dependency, not exported from the stable namespace. See [docs/HANDOFF_EMITTER.md](docs/HANDOFF_EMITTER.md).
 
+## [1.4.1]
+
+A backward-compatible patch: no stable API, wire contract or dependency changed, and nothing new is required of callers or of the platform.
+
+### Fixed (Experimental): refused execution uploads are no longer silent
+
+- `ExecutionHTTPExporter`: a `403` from the execution, classification or model-usage endpoint now logs one `WARNING` per endpoint per process (not per event), for example
+  `step trace upload refused (403): credential lacks execution:ingest. Re-issue a credential in the portal.` The scope comes from `error.missing_scope` in the response when
+  the platform sends it (only a plain `word:word` code is accepted) and is otherwise inferred from the endpoint. Credentials, payloads and response bodies are never logged.
+- `ExecutionDeliveryStatus.refused_scope`: a tuple of the distinct scopes a `403` reported as missing, in first-seen order; empty by default. The field is new and defaulted, so existing code that reads or builds the status is unaffected.
+
 ## [1.4.0]
 
 A backward-compatible minor release under [docs/VERSIONING.md](docs/VERSIONING.md). The release date is the upload
