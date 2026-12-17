@@ -269,7 +269,7 @@ class CalibrationReport:
     def __init__(self, document: Mapping[str, Any]) -> None:
         copied = json.loads(json.dumps(document))
         validate(copied, load_schema("calibration-report"))
-        self._document = copied
+        self._document: dict[str, Any] = copied
 
     @property
     def document(self) -> dict[str, Any]:

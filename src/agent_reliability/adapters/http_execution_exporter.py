@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import random
+import re
 import threading
 import time
 from collections import deque
@@ -31,7 +33,10 @@ from agent_reliability.adapters._http_protocol import (
 )
 from agent_reliability.adapters.http_event_sink import _client_options
 from agent_reliability.experimental.instrumentation.export import (
+    CLASSIFICATION_PATH,
     SOURCE,
+    STRUCTURE_PATH,
+    USAGE_PATH,
     ExportRequest,
     build_requests,
 )
@@ -43,6 +48,31 @@ from agent_reliability.experimental.instrumentation.model import (
 _MAX_RESPONSE = 65536
 _MAX_RETRY_AFTER = 30.0
 _RETRYABLE = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+_LOG = logging.getLogger(__name__)
+# What a refused endpoint is called in the warning, and the scope it needs.
+_REFUSED_WHAT = {
+    STRUCTURE_PATH: ("step trace upload", "execution:ingest"),
+    CLASSIFICATION_PATH: ("step trace upload", "execution:ingest"),
+    USAGE_PATH: ("token usage upload", "execution_resource:ingest"),
+}
+# Only a plain scope code from the response is ever logged.
+_SCOPE = re.compile(r"[a-z][a-z_]{0,40}:[a-z][a-z_]{0,40}\Z")
+_warned: set[str] = set()
+_warned_lock = threading.Lock()
+
+
+def _refused_scope(path: str, body: bytes) -> str | None:
+    """The scope a 403 says is missing (``error.missing_scope``), else inferred."""
+    try:
+        value = json.loads(body.decode("utf-8", errors="strict"))
+        named = value["error"]["missing_scope"]
+        if isinstance(named, str) and _SCOPE.match(named):
+            return named
+    except (ValueError, RecursionError, KeyError, TypeError):
+        pass
+    entry = _REFUSED_WHAT.get(path)
+    return entry[1] if entry else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +93,8 @@ class ExecutionDeliveryStatus:
     retries: int
     retry_exhausted: int
     last_error: str | None
+    #: Scopes a 403 reported as missing, in first-seen order (codes only).
+    refused_scope: tuple[str, ...] = ()
 
 
 class ExecutionHTTPExporter:
@@ -324,6 +356,8 @@ class ExecutionHTTPExporter:
                     delay = None if seconds is None else min(_MAX_RETRY_AFTER, seconds)
                 else:
                     self._count("requests_rejected")
+                    if status == 403:
+                        self._note_refused(request.path, body)
                     return f"http_{status}"
             if attempt + 1 < self._attempts:
                 pause = (
@@ -334,6 +368,32 @@ class ExecutionHTTPExporter:
                 self._wake.wait(pause)  # close() interrupts the backoff
         self._count("retry_exhausted")
         return label
+
+    def _note_refused(self, path: str, body: bytes) -> None:
+        """Record a 403 and warn once per endpoint per process. Never raises."""
+        try:
+            scope = _refused_scope(path, body)
+            if scope is None:
+                return
+            with self._cond:
+                if scope not in self._status.refused_scope:
+                    self._status = replace(
+                        self._status,
+                        refused_scope=(*self._status.refused_scope, scope),
+                    )
+            with _warned_lock:
+                first = path not in _warned
+                _warned.add(path)
+            if first:
+                what = _REFUSED_WHAT.get(path, ("upload",))[0]
+                _LOG.warning(
+                    "%s refused (403): credential lacks %s. "
+                    "Re-issue a credential in the portal.",
+                    what,
+                    scope,
+                )
+        except Exception:
+            pass
 
     def _read(self, response: httpx.Response) -> bytes:
         data = bytearray()
